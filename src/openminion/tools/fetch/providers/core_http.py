@@ -297,10 +297,9 @@ def _prescan_meta(data: bytes, pos: int) -> tuple[str | None, int]:
                     charset = extracted
                     need_pragma = True
         elif name == b"charset":
-            if charset is None and not charset_failed:
-                charset = _html_encoding_for_label(value)
-                charset_failed = charset is None
-                need_pragma = False
+            charset = _html_encoding_for_label(value)
+            charset_failed = charset is None
+            need_pragma = False
     if need_pragma is None or charset is None:
         return None, pos
     if need_pragma and not got_pragma:

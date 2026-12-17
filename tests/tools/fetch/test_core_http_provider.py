@@ -479,3 +479,12 @@ def test_non_html_bodies_with_legacy_bytes_are_unchanged(monkeypatch) -> None:
         payload = _fetch_bytes(monkeypatch, content_type, body)
         assert _PT_TEXT not in payload["extracted_text"], content_type
         assert "\ufffd" in payload["extracted_text"], content_type
+
+
+def test_html_meta_charset_attribute_overrides_earlier_content(monkeypatch) -> None:
+    head = (
+        b'<meta content="text/html; charset=utf-8" http-equiv="content-type"'
+        b' charset="windows-1252">'
+    )
+    payload = _fetch_bytes(monkeypatch, "text/html", _html(head, _PT_LEGACY))
+    assert _PT_TEXT in payload["extracted_text"]
