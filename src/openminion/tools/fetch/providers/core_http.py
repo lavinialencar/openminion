@@ -1,3 +1,4 @@
+import codecs
 import hashlib
 import html
 import json
@@ -26,6 +27,19 @@ from ..policy import (
 
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 _CHARSET_RE = re.compile(r"charset=([A-Za-z0-9._-]+)", flags=re.IGNORECASE)
+_HTML_PRESCAN_BYTES = 1024
+_META_CHARSET_RE = re.compile(
+    rb"<meta\b[^>]*?charset\s*=\s*[\"']?\s*([A-Za-z0-9._:-]+)", flags=re.IGNORECASE
+)
+_HTML_BOMS = (
+    (b"\xef\xbb\xbf", "utf-8"),
+    (b"\xff\xfe", "utf-16-le"),
+    (b"\xfe\xff", "utf-16-be"),
+)
+# WHATWG Encoding Standard: these labels decode as windows-1252.
+_WINDOWS_1252_LABELS = frozenset(
+    {"ascii", "us-ascii", "iso-8859-1", "iso8859-1", "latin1", "l1"}
+)
 _SCRIPT_STYLE_RE = re.compile(
     r"<(script|style)\b[^>]*>.*?</\1>", flags=re.IGNORECASE | re.DOTALL
 )
@@ -101,6 +115,40 @@ def _decode_body(content_type: str, payload: bytes) -> str:
         return payload.decode(charset, errors="replace")
     except LookupError:
         return payload.decode("utf-8", errors="replace")
+
+
+def _resolve_html_charset(label: str, *, from_meta: bool) -> str | None:
+    normalized = label.strip().lower()
+    if normalized in _WINDOWS_1252_LABELS:
+        return "windows-1252"
+    try:
+        codec = codecs.lookup(normalized)
+    except LookupError:
+        return None
+    if not getattr(codec, "_is_text_encoding", True):
+        return None
+    # A document whose <meta> could be read as ASCII is not UTF-16.
+    if from_meta and codec.name.startswith("utf-16"):
+        return "utf-8"
+    return codec.name
+
+
+def _decode_html_body(content_type: str, payload: bytes) -> str:
+    """Decode HTML with the precedence BOM, header charset, then <meta> prescan."""
+    for bom, encoding in _HTML_BOMS:
+        if payload.startswith(bom):
+            return payload[len(bom) :].decode(encoding, errors="replace")
+    encoding = None
+    header_match = _CHARSET_RE.search(str(content_type or ""))
+    if header_match:
+        encoding = _resolve_html_charset(header_match.group(1), from_meta=False)
+    if encoding is None:
+        meta_match = _META_CHARSET_RE.search(payload[:_HTML_PRESCAN_BYTES])
+        if meta_match:
+            encoding = _resolve_html_charset(
+                meta_match.group(1).decode("ascii"), from_meta=True
+            )
+    return payload.decode(encoding or "utf-8", errors="replace")
 
 
 def _extract_html_title(text: str) -> str:
@@ -326,8 +374,11 @@ class CoreHttpFetchProvider(FetchProviderProtocol):
             title = ""
             language = ""
             if method != "HEAD":
-                decoded = _decode_body(content_type, response_step.body)
                 lowered_ct = content_type.lower()
+                if "text/html" in lowered_ct:
+                    decoded = _decode_html_body(content_type, response_step.body)
+                else:
+                    decoded = _decode_body(content_type, response_step.body)
                 if "application/json" in lowered_ct:
                     try:
                         parsed = json.loads(decoded)

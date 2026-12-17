@@ -257,3 +257,123 @@ def test_open_once_enforces_max_bytes() -> None:
             assert exc.code == "MAX_BYTES_EXCEEDED"
     finally:
         core_http_module.urllib.request.build_opener = original_build_opener
+
+
+_PT_TEXT = "Presidência da República. Art. 1º A locação de imóvel urbano"
+_PT_LEGACY = _PT_TEXT.encode("windows-1252")
+
+
+def _fetch_bytes(monkeypatch, content_type: str, body: bytes) -> dict:
+    provider = CoreHttpFetchProvider()
+    monkeypatch.setattr(
+        "openminion.tools.fetch.providers.core_http._enforce_url_policy",
+        lambda url, allow_private_hosts=False: object(),
+    )
+    monkeypatch.setattr(
+        "openminion.tools.fetch.providers.core_http._open_once",
+        lambda **kwargs: _FetchStep(
+            status_code=200,
+            final_url=str(kwargs["url"]),
+            headers={"content-type": content_type},
+            body=body,
+        ),
+    )
+    return provider.fetch({"url": "https://example.com/lei.htm", "method": "GET"})
+
+
+def _html(head: bytes, body: bytes) -> bytes:
+    return (
+        b"<html><head>"
+        + head
+        + b"<title>L</title></head><body>"
+        + body
+        + b"</body></html>"
+    )
+
+
+def test_html_meta_charset_decodes_legacy_bytes(monkeypatch) -> None:
+    payload = _fetch_bytes(
+        monkeypatch, "text/html", _html(b'<meta charset="windows-1252">', _PT_LEGACY)
+    )
+    assert _PT_TEXT in payload["extracted_text"]
+    assert "�" not in payload["extracted_text"]
+
+
+def test_html_http_equiv_charset_decodes_legacy_bytes(monkeypatch) -> None:
+    head = b'<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">'
+    payload = _fetch_bytes(monkeypatch, "text/html", _html(head, _PT_LEGACY))
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_header_charset_wins_over_meta(monkeypatch) -> None:
+    body = _html(b'<meta charset="utf-8">', _PT_LEGACY)
+    payload = _fetch_bytes(monkeypatch, "text/html; charset=windows-1252", body)
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_bom_wins_over_header_charset(monkeypatch) -> None:
+    body = b"\xef\xbb\xbf" + _html(b"", _PT_TEXT.encode("utf-8"))
+    payload = _fetch_bytes(monkeypatch, "text/html; charset=windows-1252", body)
+    assert _PT_TEXT in payload["extracted_text"]
+    assert not payload["extracted_text"].startswith("﻿")
+
+
+def test_html_unknown_header_label_falls_through_to_meta(monkeypatch) -> None:
+    body = _html(b'<meta charset="windows-1252">', _PT_LEGACY)
+    payload = _fetch_bytes(monkeypatch, "text/html; charset=no-such-label", body)
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_unknown_or_non_text_meta_label_keeps_utf8(monkeypatch) -> None:
+    for label in (b"no-such-label", b"rot13", b"base64"):
+        body = _html(b'<meta charset="' + label + b'">', _PT_TEXT.encode("utf-8"))
+        payload = _fetch_bytes(monkeypatch, "text/html", body)
+        assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_utf16_meta_label_is_read_as_utf8(monkeypatch) -> None:
+    body = _html(b'<meta charset="utf-16">', _PT_TEXT.encode("utf-8"))
+    payload = _fetch_bytes(monkeypatch, "text/html", body)
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_meta_after_prescan_window_is_ignored(monkeypatch) -> None:
+    filler = b"<!--" + b"x" * 1100 + b"-->"
+    body = _html(filler + b'<meta charset="windows-1252">', _PT_LEGACY)
+    payload = _fetch_bytes(monkeypatch, "text/html", body)
+    assert "�" in payload["extracted_text"]
+
+
+def test_html_body_truncated_inside_meta_label_keeps_utf8(monkeypatch) -> None:
+    body = _PT_TEXT.encode("utf-8") + b'<meta charset="windows-12'
+    payload = _fetch_bytes(monkeypatch, "text/html", body)
+    assert payload["ok"] is True
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_unlabeled_utf8_html_is_unchanged(monkeypatch) -> None:
+    payload = _fetch_bytes(
+        monkeypatch, "text/html", _html(b"", _PT_TEXT.encode("utf-8"))
+    )
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_unlabeled_legacy_html_without_meta_keeps_utf8_replacement(monkeypatch) -> None:
+    payload = _fetch_bytes(monkeypatch, "text/html", _html(b"", _PT_LEGACY))
+    assert "�" in payload["extracted_text"]
+
+
+def test_non_html_bodies_ignore_meta_charset(monkeypatch) -> None:
+    legacy_with_meta = b'<meta charset="windows-1252">' + _PT_LEGACY
+    for content_type in ("text/plain", "application/xml", ""):
+        payload = _fetch_bytes(monkeypatch, content_type, legacy_with_meta)
+        assert "�" in payload["extracted_text"], content_type
+
+
+def test_html_decoding_keeps_raw_body_and_hash(monkeypatch) -> None:
+    import hashlib
+
+    body = _html(b'<meta charset="windows-1252">', _PT_LEGACY)
+    payload = _fetch_bytes(monkeypatch, "text/html", body)
+    assert payload["raw_body"] == body
+    assert payload["meta"]["hash"] == f"sha256:{hashlib.sha256(body).hexdigest()}"
