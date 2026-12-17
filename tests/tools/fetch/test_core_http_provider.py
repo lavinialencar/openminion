@@ -377,3 +377,105 @@ def test_html_decoding_keeps_raw_body_and_hash(monkeypatch) -> None:
     payload = _fetch_bytes(monkeypatch, "text/html", body)
     assert payload["raw_body"] == body
     assert payload["meta"]["hash"] == f"sha256:{hashlib.sha256(body).hexdigest()}"
+
+
+def _legacy_decode_body(content_type: str, payload: bytes) -> str:
+    from openminion.tools.fetch.providers.core_http import _decode_body
+
+    return _decode_body(content_type, payload)
+
+
+def test_html_commented_out_meta_does_not_select(monkeypatch) -> None:
+    head = b'<!-- <meta charset="windows-1252"> -->'
+    payload = _fetch_bytes(
+        monkeypatch, "text/html", _html(head, _PT_TEXT.encode("utf-8"))
+    )
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_unclosed_comment_stops_prescan(monkeypatch) -> None:
+    body = b'<html><!-- never closed <meta charset="windows-1252">' + _PT_LEGACY
+    payload = _fetch_bytes(monkeypatch, "text/html", body)
+    assert "�" in payload["extracted_text"]
+
+
+def test_html_meta_inside_quoted_attribute_does_not_select(monkeypatch) -> None:
+    head = b"<link title='<meta charset=windows-1252>' rel=x>"
+    payload = _fetch_bytes(
+        monkeypatch, "text/html", _html(head, _PT_TEXT.encode("utf-8"))
+    )
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_duplicate_charset_attribute_first_wins(monkeypatch) -> None:
+    head = b'<meta charset="windows-1252" charset="utf-8">'
+    payload = _fetch_bytes(monkeypatch, "text/html", _html(head, _PT_LEGACY))
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_meta_cut_at_prescan_boundary_does_not_select(monkeypatch) -> None:
+    meta = b'<meta charset="windows-1252">'
+    filler = b"<p>" + b"x" * (1024 - 3 - 10)
+    body = filler + meta + _PT_LEGACY
+    assert len(filler) < 1024 < len(filler) + len(meta)
+    payload = _fetch_bytes(monkeypatch, "text/html", body)
+    assert "�" in payload["extracted_text"]
+
+
+def test_html_unsupported_labels_fall_through_to_decode_body(monkeypatch) -> None:
+    from openminion.tools.fetch.providers.core_http import _decode_html_body
+
+    utf8_body = _html(b"", _PT_TEXT.encode("utf-8"))
+    for label in ("utf-7", "rot_13", "base64_codec", "utf-16-foo", "replacement"):
+        content_type = f"text/html; charset={label}"
+        assert _decode_html_body(content_type, utf8_body) == _legacy_decode_body(
+            content_type, utf8_body
+        ), label
+        _fetch_bytes(monkeypatch, content_type, utf8_body)
+        meta_body = _html(
+            b'<meta charset="' + label.encode() + b'">', _PT_TEXT.encode("utf-8")
+        )
+        assert _decode_html_body("text/html", meta_body) == _legacy_decode_body(
+            "text/html", meta_body
+        ), label
+        payload = _fetch_bytes(monkeypatch, "text/html", meta_body)
+        assert _PT_TEXT in payload["extracted_text"], label
+
+
+def test_html_header_label_outside_table_keeps_todays_decoding(monkeypatch) -> None:
+    body = _html(b"", _PT_TEXT.encode("cp850"))
+    payload = _fetch_bytes(monkeypatch, "text/html; charset=cp850", body)
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_header_iso_8859_1_decodes_as_windows_1252(monkeypatch) -> None:
+    body = _html(b"", "“Lei” – €".encode("windows-1252"))
+    payload = _fetch_bytes(monkeypatch, "text/html; charset=iso-8859-1", body)
+    assert "“Lei” – €" in payload["extracted_text"]
+
+
+def test_html_utf16_meta_labels_read_as_utf8(monkeypatch) -> None:
+    for label in (b"utf-16le", b"utf-16", b"UTF-16BE"):
+        body = _html(b'<meta charset="' + label + b'">', _PT_TEXT.encode("utf-8"))
+        payload = _fetch_bytes(monkeypatch, "text/html", body)
+        assert _PT_TEXT in payload["extracted_text"], label
+
+
+def test_html_unsupported_header_then_valid_meta(monkeypatch) -> None:
+    body = _html(b'<meta charset="windows-1252">', _PT_LEGACY)
+    payload = _fetch_bytes(monkeypatch, "text/html; charset=utf-7", body)
+    assert _PT_TEXT in payload["extracted_text"]
+
+
+def test_html_http_equiv_without_pragma_does_not_select(monkeypatch) -> None:
+    head = b'<meta content="text/html; charset=windows-1252">'
+    payload = _fetch_bytes(monkeypatch, "text/html", _html(head, _PT_LEGACY))
+    assert "�" in payload["extracted_text"]
+
+
+def test_non_html_bodies_with_legacy_bytes_are_unchanged(monkeypatch) -> None:
+    body = b'<meta charset="windows-1252">' + _PT_LEGACY
+    for content_type in ("application/json", "application/xml", "text/plain"):
+        payload = _fetch_bytes(monkeypatch, content_type, body)
+        assert _PT_TEXT not in payload["extracted_text"], content_type
+        assert "\ufffd" in payload["extracted_text"], content_type
